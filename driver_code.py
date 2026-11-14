@@ -39,11 +39,7 @@ def full_run(patient_id: str, data_path: str, seg_path: str) -> None:
 def main() -> None:
     """Run and log analysis of 4D flow data."""
     logging.basicConfig(stream=sys.stdout, level=logging.INFO)
-    patient = patient_class.Patient4DFlow(
-        "Prab",
-        "/Users/bkhardy/Dropbox (University of Michigan)/4D Flow Test Data/Prab 9.27.23/",
-        "Segmentation.nrrd",
-    )
+    patient = patient_class.Patient4DFlow("CR")
 
     patient.add_skeleton()
     patient.draw_planes()
