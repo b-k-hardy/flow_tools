@@ -1,6 +1,4 @@
-"""Module that definds the Patient4DFlow class."""
-
-from __future__ import annotations
+"""Module that defines the Patient4DFlow class."""
 
 import logging
 import subprocess
@@ -15,76 +13,60 @@ from scipy import ndimage
 from tqdm import tqdm
 
 import patient4Dflow.plot_results as pr
-import patient4Dflow.read_dicoms as rd
 import patient4Dflow.seg_module as sm
 
 PA_TO_MMHG = 0.00750061683
-PVPYTHON_PATH = "/Applications/ParaView-5.13.1.app/Contents/bin/pvbatch"
+PVPYTHON_PATH = 1
 
 logger = logging.getLogger(__name__)
 
 
+# FIXME: I think I've done some goofy things in terms of modifying in-place or adding instance variables. May need to rethink idk
 class Patient4DFlow:
     """Class to store and analyze 4D flow MRI data for a single patient.
 
     Specialized helper functions are contained in additional modules of the patient4Dflow library.
     """
 
-    def __init__(
-        self,
-        patient_id: str,
-        data_directory: str,
-        seg_path: str = "user",
-    ) -> None:
-        """Initialize Patient4DFlow object.
+    def __init__(self, data_id: str, data_directory: str | Path | None = None) -> None:
+        """Initialize Patient4DFlow object by loading data from HDF5 files.
 
         Args:
-            patient_id (str): Anonymized patient ID.
-            data_directory (str): Absolute path to patient data directory.
-            seg_path (str, optional): Name of segmentation or relative path to segmentation from data directory.
-            Defaults to "user" to prompt user for input.
+            data_id (str): ID of patient. Needs to be the same as the one given in `read_dicoms.py`.
+            data_directory (str | None, optional): Option to override default data directory path. Defaults to None.
 
         """
-        self.id = patient_id
-        self.data_directory = data_directory
-        self.mag_data, self.ssfp_data, self.flow_data, self.dx, self.dt = rd.import_all_dicoms(self.data_directory)
-
-        self.flow_data = np.flip(self.flow_data, axis=0)
-        self.flow_data[0] *= -1
-        self.flow_data = self.flow_data.copy()
-        self.segmentation, self.seg_origin, self.seg_spacing = self.add_segmentation(
-            seg_path,
-        )
-        self.mask = np.array(self.segmentation != 0).astype(np.float64).copy()
-
-        # NOTE: TEMPORARY VALUES BEFORE I FIX EVERYTHING
-        self.res = np.array(self.mag_data.shape)
+        self.id = data_id
+        self.data_directory = Path(f"data/{data_id}") if data_directory is None else Path(data_directory)
+        self.flow_data, self.dx, self.dt, self.res, self.mask = self._load_data()
 
     def __str__(self) -> str:
         """Print patient ID and data directory."""
         return f"Patient ID: {self.id} @ location {self.data_directory}"
 
-    def add_segmentation(self, path_input: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Add segmentation from 3D Slicer.
+    def _load_data(self) -> tuple[np.ndarray, np.ndarray, float, np.ndarray, np.ndarray]:
+        """Load flow data and segmentation from HDF5 files."""
+        with h5py.File(self.data_directory / "h5" / f"{self.id}_vel.h5", "r") as f:
+            flow_data = np.asarray(f["v"])
+            dx = np.asarray(f["dx"])
+            dt = float(np.asarray(f["dt"]))
+            res = np.asarray(f["res"])
 
-        Args:
-            path_input (str): path to NRRD segmentation file
+        with h5py.File(self.data_directory / "h5" / f"{self.id}_mask.h5", "r") as f:
+            mask = np.asarray(f["mask"])
 
-        Returns:
-            tuple[np.ndarray, np.ndarray, np.ndarray]: segmentation array, origin coordinates, and voxel spacing/affine
+        return flow_data, dx, dt, res, mask
 
-        """
-        seg_path = input("Enter relative path to segmentation: ") if path_input == "user" else path_input
+    def add_skeleton(self) -> None:
+        """Create a skeleton from the segmentation and plot it."""
+        skel_image, skel_rough, self.skeleton, self.skeleton_ddx = sm.smooth_skeletonize(self.mask)
+        pr.plot_seg_skeleton(self.mask, skel_image, skel_rough, self.skeleton)
 
-        segmentation, origin, spacing = rd.import_segmentation(
-            self.data_directory + seg_path,
-        )
-
-        # NOTE: PROBABLY GOING TO BE TEMPORARY CODE AS I WORK THINGS OUT
-        segmentation = np.transpose(segmentation, (1, 0, 2))
-        segmentation = np.flip(segmentation, axis=2)
-
-        return segmentation, origin, spacing
+    def draw_planes(self) -> None:
+        """Call plane drawing tool and add inlet/outlet masks."""
+        self.outlet, self.inlet = sm.plane_drawer(self.mask, self.skeleton, self.skeleton_ddx)
+        self.inlet = ndimage.binary_dilation(self.inlet) * self.mask
+        self.outlet = ndimage.binary_dilation(self.outlet) * self.mask
 
     def check_orientation(self) -> None:
         """Quick check to make sure 4D flow data is oriented correctly after import.
@@ -94,50 +76,9 @@ class Patient4DFlow:
         """
         mag = self.mag_data[:, :, :, 6].copy()
 
-        u = self.flow_data[0, :, :, :, 6].copy() * self.mask
-        v = self.flow_data[1, :, :, :, 6].copy() * self.mask
-        w = self.flow_data[2, :, :, :, 6].copy() * self.mask
-        vel = np.stack([u.flatten(), v.flatten(), w.flatten()], axis=-1)
-
-        vel_frame = pv.ImageData(dimensions=self.flow_data.shape[1:4], spacing=self.dx)
-        vel_frame.cell_data["Velocity"] = vel
-        vel_frame.save(f"{self.id}_check_vel.vti")
-
         mag_frame = pv.ImageData(dimensions=self.mag_data.shape)  # I don't have spacing info read
-        mag_frame.cell_data["Magnitude"] = mag.flatten()
+        mag_frame.cell_data["Magnitude"] = mag.flatten(order="F")
         mag_frame.save(f"{self.id}_check_mag.vti")
-
-        # unfortunately it seems like the only solution here is to write a timeframe to disk then load
-        # back in. That sucks and is inefficient but whatever.
-
-    def export_vel_to_vti(self, output_dir: None | str = None) -> None:
-        """Export flow velocity data to VTK ImageData format.
-
-        Args:
-            output_dir (None | str, optional): Path to vti output directory. Defaults to None to autogenerate directory.
-
-        """
-        if output_dir is not None:
-            output_dir = f"{self.data_directory}/{output_dir}"
-        else:
-            output_dir = f"{self.data_directory}/{self.id}_flow_vti"
-
-        # make sure output path exists, create directory if not
-        Path(output_dir).mkdir(parents=True, exist_ok=True)
-
-        logger.info("Exporting to VTI...")
-        for t in tqdm(range(self.flow_data.shape[-1])):
-            # write velocity field one timestep at a time
-            u = self.flow_data[0, :, :, :, t].copy() * self.mask
-            v = self.flow_data[1, :, :, :, t].copy() * self.mask
-            w = self.flow_data[2, :, :, :, t].copy() * self.mask
-            vel = np.stack([u.flatten(), v.flatten(), w.flatten()], axis=-1)
-
-            out_path = f"{output_dir}/{self.id}_flow_{t:03d}.vti"
-
-            frame = pv.ImageData(dimensions=self.flow_data.shape[1:4], spacing=self.dx)
-            frame.cell_data["Velocity"] = vel
-            frame.save(out_path)
 
     def export_to_mat(self, output_dir: None | str = None) -> None:
         """Export flow velocity struct and mask data to MATLAB .mat files.
@@ -199,17 +140,6 @@ class Patient4DFlow:
             f.create_dataset("inlet", data=self.inlet)
             f.create_dataset("outlet", data=self.outlet)
 
-    def add_skeleton(self) -> None:
-        """Create a skeleton from the segmentation and plot it."""
-        skel_image, skel_rough, self.skeleton, self.skeleton_ddx = sm.smooth_skeletonize(self.segmentation)
-        pr.plot_seg_skeleton(self.segmentation, skel_image, skel_rough, self.skeleton)
-
-    def draw_planes(self) -> None:
-        """Call plane drawing tool and add inlet/outlet masks."""
-        self.outlet, self.inlet = sm.plane_drawer(self.segmentation, self.skeleton, self.skeleton_ddx)
-        self.inlet = ndimage.binary_dilation(self.inlet) * self.mask
-        self.outlet = ndimage.binary_dilation(self.outlet) * self.mask
-
     def get_ste_drop(self) -> None:
         """Use matlabengine to call STE MATLAB function and estimate a pressure drop.
 
@@ -252,8 +182,8 @@ class Patient4DFlow:
             p = self.p_STE[:, :, :, t].copy()  # * self.mask
             out_path = f"{output_dir}/{self.id}_p_STE_{t:03d}.vti"
 
-            frame = pv.ImageData(dimensions=self.p_STE.shape[:-1], spacing=self.dx / 2)
-            frame.cell_data["Relative Pressure"] = p.flatten()
+            frame = pv.ImageData(dimensions=np.asarray(p.shape, dtype=int) + 1, spacing=self.dx / 2)
+            frame.cell_data["Relative Pressure"] = p.flatten(order="F")
             frame.save(out_path)
 
             # NOTE: CURRENTLY ASSUMING RESAMPLING FACTOR of 2...
