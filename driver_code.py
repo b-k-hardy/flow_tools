@@ -3,7 +3,7 @@
 import logging
 import sys
 
-from patient4Dflow import patient_class
+from flow_tools.patient4Dflow import patient_class
 
 logger = logging.getLogger(__name__)
 

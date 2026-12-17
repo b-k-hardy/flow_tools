@@ -12,11 +12,11 @@ import scipy.io as sio
 from scipy import ndimage
 from tqdm import tqdm
 
-import patient4Dflow.plot_results as pr
-import patient4Dflow.seg_module as sm
+import flow_tools.patient4Dflow.plot_results as pr
+import flow_tools.patient4Dflow.seg_module as sm
 
 PA_TO_MMHG = 0.00750061683
-REPO_ROOT = Path(__file__).resolve().parents[1]
+PARAVIEW_SCRIPT = Path(__file__).resolve().parents[1] / "paraview_scripts" / "paraview_trace.py"
 
 logger = logging.getLogger(__name__)
 
@@ -191,7 +191,7 @@ class Patient4DFlow:
         subprocess.run(
             [
                 load_executable_path("pvbatch"),
-                str(REPO_ROOT / "paraview_scripts" / "paraview_trace.py"),
+                str(PARAVIEW_SCRIPT),
                 self.id,
                 str(self.data_directory),
                 str(self.res[-1]),
@@ -201,8 +201,11 @@ class Patient4DFlow:
 
 
 def load_executable_path(name: str) -> str:
-    """Look up the path to an external program (pvbatch or matlab) in config/code_paths.toml."""
-    with (REPO_ROOT / "config" / "code_paths.toml").open("rb") as f:
+    """Look up the path to an external program (pvbatch or matlab) in config/code_paths.toml.
+
+    Like the data/ directory, config/ is looked up relative to where Python is run from.
+    """
+    with Path("config/code_paths.toml").open("rb") as f:
         return tomllib.load(f)["executables"][name]
 
 
