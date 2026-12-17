@@ -10,19 +10,6 @@ from skimage.morphology import skeletonize
 MAX_PLANE_SIZE = 10
 
 
-def create_distance_matrix(points: np.ndarray) -> np.ndarray:
-    """Create a distance matrix between all points in 3D space.
-
-    Args:
-        points (np.ndarray): location of points in 3D space
-
-    Returns:
-        np.ndarray: L2 norm distance matrix between all points
-
-    """
-    return np.sqrt(((points[:, :, None] - points[:, :, None].T) ** 2).sum(axis=1))
-
-
 def gen_orthogonal_vectors(normal: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Generate two orthogonal vectors to the given normal vector.
 
@@ -117,47 +104,16 @@ def generate_plane_volume(
     return np.array(plane_vol_idx).T, plane_vol
 
 
-# NOTE: this code has a few weird redundant steps that I can clean up later...
-def greedy_tsp(cost_matrix: np.ndarray, start_idx: int = 0) -> list:
-    """Return the path with the lowest cost using a greedy algorithm.
-
-    Function that takes inspiration from the classic traveling salesman problem, but implemented
-    with an extremely greedy method. An exact solution is far from guaranteed; the outcome is heavily
-    dependent on the starting index. Essentially, each step in the path is determined by finding
-    whichever adjacent point is the closest.
+def skeleton_points_to_graph(pts_ijk: np.ndarray) -> nx.Graph:
+    """Connect skeleton voxels that touch (26-connectivity), weighting edges by distance in voxels.
 
     Args:
-        cost_matrix (np.ndarray): 2D array/matrix that stores the cost (generally some measure of distance)
-        of moving from one point to another.
-        start_idx (int, optional): Index of the point to start with. Defaults to 0.
+        pts_ijk (np.ndarray): n_points x 3 array of skeleton voxel indices
 
     Returns:
-        list: Returns the path with the lowest cost.
+        nx.Graph: graph with one node per skeleton voxel
 
     """
-    path = []
-    path.append(start_idx)
-    num_points = cost_matrix.shape[0]
-
-    for i in range(num_points):
-        cost_matrix[i, i] = np.nan
-
-    valid_idx = set(np.arange(num_points))
-    valid_idx.remove(start_idx)
-    cost_matrix[:, start_idx] = np.nan
-
-    position = start_idx
-    while valid_idx:
-        step = np.nanargmin(cost_matrix[position, :])
-        path.append(step)
-        valid_idx.remove(step)
-        cost_matrix[:, step] = np.nan
-        position = step
-
-    return path
-
-
-def skeleton_points_to_graph(pts_ijk):
     pts = [tuple(p) for p in pts_ijk]
     S = set(pts)
     G = nx.Graph()
@@ -176,9 +132,20 @@ def skeleton_points_to_graph(pts_ijk):
     return G
 
 
-def graph_diameter_path(G):
+def graph_diameter_path(G: nx.Graph) -> list[tuple[int, int, int]]:
+    """Find the longest shortest path through the skeleton, which leaves out any side branches.
+
+    Only the largest connected piece of the graph is used.
+
+    Args:
+        G (nx.Graph): skeleton graph from skeleton_points_to_graph
+
+    Returns:
+        list[tuple[int, int, int]]: ordered voxel indices from one end of the vessel to the other
+
+    """
     # double sweep using weighted shortest paths
-    a = next(iter(G.nodes))
+    a = next(iter(max(nx.connected_components(G), key=len)))
     dist_a = nx.single_source_dijkstra_path_length(G, a, weight="weight")
     b = max(dist_a, key=dist_a.get)
 
@@ -189,23 +156,26 @@ def graph_diameter_path(G):
 
 
 def smooth_skeletonize(segmentation: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Convert a binary segmentation to an array of smoothed skeleton points.
+    """Convert a binary segmentation to an ordered, smoothed centerline.
+
+    The segmentation is dilated first to close the gap left by a dissection flap.
 
     Args:
         segmentation (np.ndarray): 3D binary segmentation array
 
     Returns:
-        tuple: _description_
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]: skeleton image, ordered skeleton points,
+        smoothed spline points, and spline derivative
 
     """
     segmentation_dilated = binary_dilation(segmentation, iterations=5)
     skel = skeletonize(segmentation_dilated.astype(np.uint8))  # downcast to save time
-    points = np.array(np.nonzero(skel)).T
+    graph = skeleton_points_to_graph(np.argwhere(skel))
+    points = np.array(graph_diameter_path(graph))
 
-    distance_matrix = create_distance_matrix(points)
-    start = np.argmax(points[:, 0])
-    best_path = greedy_tsp(distance_matrix, start)
-    points = points[best_path]
+    # the path can come out in either direction; plane_drawer relies on it to tell inlet from outlet
+    if points[0, 0] < points[-1, 0]:
+        points = points[::-1]
 
     tck, u = splprep([points[:, 0], points[:, 1], points[:, 2]])
     new_points = splev(u, tck)
