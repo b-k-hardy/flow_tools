@@ -3,6 +3,7 @@
 import logging
 import os
 import sys
+import tomllib
 from pathlib import Path
 
 import h5py
@@ -12,7 +13,6 @@ import numpy as np
 import pydicom
 import pyvista as pv
 import scipy.io as sio
-from ruamel.yaml import YAML
 from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
@@ -551,10 +551,9 @@ def main():
     logging.basicConfig(stream=sys.stdout, level=logging.INFO)
 
     # read in config file for DICOM paths and other parameters
-    yaml = YAML(typ="safe")
-    config_path = Path(__file__).resolve().parent / "config" / "dicom_paths.yaml"
-    with config_path.open(encoding="utf-8") as f:
-        config = yaml.load(f)
+    config_path = Path(__file__).resolve().parent / "config" / "dicom_paths.toml"
+    with config_path.open("rb") as f:
+        config = tomllib.load(f)
 
     data_id = config["data_id"]
     base_dicom_directory = config["flow"]["dicom_dir"]

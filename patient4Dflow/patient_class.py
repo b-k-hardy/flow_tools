@@ -2,13 +2,13 @@
 
 import logging
 import subprocess
+import tomllib
 from pathlib import Path
 
 import h5py
 import numpy as np
 import pyvista as pv
 import scipy.io as sio
-from ruamel.yaml import YAML
 from scipy import ndimage
 from tqdm import tqdm
 
@@ -201,9 +201,9 @@ class Patient4DFlow:
 
 
 def load_executable_path(name: str) -> str:
-    """Look up the path to an external program (pvbatch or matlab) in config/code_paths.yaml."""
-    with (REPO_ROOT / "config" / "code_paths.yaml").open(encoding="utf-8") as f:
-        return YAML(typ="safe").load(f)["executables"][name]
+    """Look up the path to an external program (pvbatch or matlab) in config/code_paths.toml."""
+    with (REPO_ROOT / "config" / "code_paths.toml").open("rb") as f:
+        return tomllib.load(f)["executables"][name]
 
 
 def run_matlab_function(
