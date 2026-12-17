@@ -5,10 +5,10 @@ import subprocess
 from pathlib import Path
 
 import h5py
-import nibabel as nib
 import numpy as np
 import pyvista as pv
 import scipy.io as sio
+from ruamel.yaml import YAML
 from scipy import ndimage
 from tqdm import tqdm
 
@@ -16,7 +16,7 @@ import patient4Dflow.plot_results as pr
 import patient4Dflow.seg_module as sm
 
 PA_TO_MMHG = 0.00750061683
-PVPYTHON_PATH = 1
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,8 @@ class Patient4DFlow:
             res = np.asarray(f["res"])
 
         with h5py.File(self.data_directory / "h5" / f"{self.id}_mask.h5", "r") as f:
-            mask = np.asarray(f["mask"])
+            # collapse any segment labels to 0/1; float64 because MATLAB won't multiply int16 and double arrays
+            mask = (np.asarray(f["mask"]) != 0).astype(np.float64)
 
         return flow_data, dx, dt, res, mask
 
@@ -67,18 +68,6 @@ class Patient4DFlow:
         self.outlet, self.inlet = sm.plane_drawer(self.mask, self.skeleton, self.skeleton_ddx)
         self.inlet = ndimage.binary_dilation(self.inlet) * self.mask
         self.outlet = ndimage.binary_dilation(self.outlet) * self.mask
-
-    def check_orientation(self) -> None:
-        """Quick check to make sure 4D flow data is oriented correctly after import.
-
-        Data from one timeframe is exported to VTK format for visualization in ParaView.
-        The goal would be to check for any orientation issues in the data, including vector direction.
-        """
-        mag = self.mag_data[:, :, :, 6].copy()
-
-        mag_frame = pv.ImageData(dimensions=self.mag_data.shape)  # I don't have spacing info read
-        mag_frame.cell_data["Magnitude"] = mag.flatten(order="F")
-        mag_frame.save(f"{self.id}_check_mag.vti")
 
     def export_to_mat(self, output_dir: None | str = None) -> None:
         """Export flow velocity struct and mask data to MATLAB .mat files.
@@ -147,7 +136,7 @@ class Patient4DFlow:
         in this function. Make sure to export the data to .mat files with export_to_mat() before running this function.
         """
         output = run_matlab_function(
-            "/Applications/MATLAB_R2025b.app/bin/matlab",
+            load_executable_path("matlab"),
             "/Users/bkhardy/Developer/GitHub/flow_tools",
             "out.mat",
             "ste",
@@ -183,7 +172,7 @@ class Patient4DFlow:
             out_path = f"{output_dir}/{self.id}_p_STE_{t:03d}.vti"
 
             frame = pv.ImageData(dimensions=np.asarray(p.shape, dtype=int) + 1, spacing=self.dx / 2)
-            frame.cell_data["Relative Pressure"] = p.flatten(order="F")
+            frame.cell_data["Pressure"] = p.flatten(order="F")
             frame.save(out_path)
 
             # NOTE: CURRENTLY ASSUMING RESAMPLING FACTOR of 2...
@@ -194,34 +183,27 @@ class Patient4DFlow:
         figure.savefig(f"{self.id}_STE_dP.pdf")
 
     def paraview_analysis(self) -> None:
-        """Run pvpython script for post-processing.
+        """Run pvbatch script for post-processing.
 
-        This script will output a video showing the velocity and pressure fields over time.
+        This script will output a video showing the velocity and pressure fields over time. It needs the velocity .vti
+        files from `read_dicoms.py` and the pressure .vti files from export_p_field_to_vti().
         """
         subprocess.run(
             [
-                PVPYTHON_PATH,
-                "../paraview_scripts/paraview_trace.py",
+                load_executable_path("pvbatch"),
+                str(REPO_ROOT / "paraview_scripts" / "paraview_trace.py"),
                 self.id,
-                self.data_directory,
-                str(self.mag_data.shape[-1]),
+                str(self.data_directory),
+                str(self.res[-1]),
             ],
             check=False,
         )
 
-    def export_to_nifti(self) -> None:
-        """Export SSFP image to Nifti format for testing segmentation U-Net."""
-        self.mask = np.transpose(self.mask, (2, 1, 0))
-        self.flow_data = np.transpose(self.flow_data, (0, 3, 2, 1, 4))
-        self.ssfp_data = np.transpose(self.ssfp_data, (2, 1, 0))
-        self.ssfp_data = np.flip(self.ssfp_data, axis=(1, 2))
-        self.flow_data = np.flip(self.flow_data, axis=0)
 
-        self.convert_to_vti()
-
-        img = nib.Nifti1Image(self.ssfp_data.astype(np.int16).copy(), np.eye(4))
-
-        nib.save(img, "test.nii.gz")
+def load_executable_path(name: str) -> str:
+    """Look up the path to an external program (pvbatch or matlab) in config/code_paths.yaml."""
+    with (REPO_ROOT / "config" / "code_paths.yaml").open(encoding="utf-8") as f:
+        return YAML(typ="safe").load(f)["executables"][name]
 
 
 def run_matlab_function(
