@@ -40,6 +40,11 @@ class Patient4DFlow:
         self.data_directory = Path(f"data/{data_id}") if data_directory is None else Path(data_directory)
         self.flow_data, self.dx, self.dt, self.res, self.mask = self._load_data()
 
+        # A dynamic mask has a time axis (x, y, z, t). The geometry steps need a single 3D mask, so they use every voxel
+        # that is inside the vessel at any point in the cycle.
+        self.is_dynamic = self.mask.ndim == 4
+        self.reference_mask = self.mask.max(axis=-1) if self.is_dynamic else self.mask
+
     def __str__(self) -> str:
         """Print patient ID and data directory."""
         return f"Patient ID: {self.id} @ location {self.data_directory}"
@@ -60,14 +65,21 @@ class Patient4DFlow:
 
     def add_skeleton(self) -> None:
         """Create a skeleton from the segmentation and plot it."""
-        skel_image, skel_rough, self.skeleton, self.skeleton_ddx = sm.smooth_skeletonize(self.mask)
-        pr.plot_seg_skeleton(self.mask, skel_image, skel_rough, self.skeleton)
+        skel_image, skel_rough, skeleton, skeleton_ddx = sm.smooth_skeletonize(self.reference_mask)
+        self.skeleton, self.skeleton_ddx = sm.orient_against_flow(
+            skeleton, skeleton_ddx, self.flow_data, self.reference_mask, self.dx
+        )
+        pr.plot_seg_skeleton(self.reference_mask, skel_image, skel_rough, self.skeleton)
 
     def draw_planes(self) -> None:
-        """Call plane drawing tool and add inlet/outlet masks."""
-        self.outlet, self.inlet = sm.plane_drawer(self.mask, self.skeleton, self.skeleton_ddx)
-        self.inlet = ndimage.binary_dilation(self.inlet) * self.mask
-        self.outlet = ndimage.binary_dilation(self.outlet) * self.mask
+        """Call plane drawing tool and add inlet/outlet masks.
+
+        Both masks are 3D and fixed in time, even for a dynamic mask. Multiply by a frame of self.mask to get the part
+        of the plane that is inside the vessel at that time.
+        """
+        self.outlet, self.inlet = sm.plane_drawer(self.reference_mask, self.skeleton, self.skeleton_ddx, self.dx)
+        self.inlet = ndimage.binary_dilation(self.inlet) * self.reference_mask
+        self.outlet = ndimage.binary_dilation(self.outlet) * self.reference_mask
 
     def export_to_mat(self, output_dir: None | str = None) -> None:
         """Export flow velocity struct and mask data to MATLAB .mat files.
@@ -135,6 +147,9 @@ class Patient4DFlow:
         It is significantly more reliable to load the .mat data in the MATLAB function than to pass it as an argument
         in this function. Make sure to export the data to .mat files with export_to_mat() before running this function.
         """
+        if self.is_dynamic:
+            raise NotImplementedError("vWERP's STE estimator only accepts a mask that is fixed in time.")
+
         output = run_matlab_function(
             load_executable_path("matlab"),
             "/Users/bkhardy/Developer/GitHub/flow_tools",

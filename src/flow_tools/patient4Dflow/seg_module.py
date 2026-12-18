@@ -5,9 +5,10 @@ import numpy as np
 import plotly.graph_objects as go
 from scipy.interpolate import splev, splprep
 from scipy.ndimage import binary_dilation
+from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
 
-MAX_PLANE_SIZE = 10
+MAX_PLANE_RADIUS = 30e-3  # [m] planes stop here so they do not cut through a neighboring vessel
 
 
 def gen_orthogonal_vectors(normal: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -34,12 +35,13 @@ def gen_orthogonal_vectors(normal: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 # NOTE: might be able to vectorize this process to find every plane at once. Will avoid slow python for loop
 # Additional vectorization will first be necessary to make this function more efficient (for loop in line 67)
-def find_planes(point: np.ndarray, normal: np.ndarray) -> np.ndarray:
+def find_planes(point: np.ndarray, normal: np.ndarray, max_radius: float) -> np.ndarray:
     """Generate a plane based on a point and its normal vector.
 
     Args:
         point (np.ndarray): Position vector of the plane center.
         normal (np.ndarray): Normal vector of the plane.
+        max_radius (float): Radius in voxels that the plane has to cover.
 
     Returns:
         np.ndarray: Array of points in the plane.
@@ -49,12 +51,15 @@ def find_planes(point: np.ndarray, normal: np.ndarray) -> np.ndarray:
     normal /= np.linalg.norm(normal)
     u, v = gen_orthogonal_vectors(normal)
 
-    u_full = np.outer(np.linspace(-15, 15, 50), u)
-    v_full = np.outer(np.linspace(-15, 15, 50), v)
+    # sample finer than one voxel so the rounded plane has no gaps
+    half_width = max(15, max_radius)
+    n = int(np.ceil(half_width * 50 / 15))
+    u_full = np.outer(np.linspace(-half_width, half_width, n), u)
+    v_full = np.outer(np.linspace(-half_width, half_width, n), v)
 
-    u_grid = np.zeros((50 * 50, 3))
-    for i in range(50):
-        u_grid[i * 50 : (i + 1) * 50, :] = u_full + v_full[i, :]
+    u_grid = np.zeros((n * n, 3))
+    for i in range(n):
+        u_grid[i * n : (i + 1) * n, :] = u_full + v_full[i, :]
 
     return u_grid + point
 
@@ -63,17 +68,19 @@ def generate_plane_volume(
     plane: np.ndarray,
     segmentation: np.ndarray,
     center_point: np.ndarray,
+    max_radius: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Take 3D plane and return the indices of the plane within the segmentation.
 
     In addition to returning the image indices of the plane, this function removes any points that are not
-    contained within the total segmentation. There is also a hard-coded maximum plane radius to prevent a single
+    contained within the total segmentation. There is also a maximum plane radius to prevent a single
     plane from cutting through the descending and ascending aorta simultaneously.
 
     Args:
         plane (np.ndarray): n_points x 3 array of points in the plane
         segmentation (np.ndarray): Binary image of the segmentation
         center_point (np.ndarray): Point on centerline where plane is generated. This serves as the center of the plane.
+        max_radius (float): Maximum plane radius in voxels.
 
     Returns:
         tuple[np.ndarray, np.ndarray]: 3D coords of plane for plotting and the plane mask for pressure calculations
@@ -85,7 +92,7 @@ def generate_plane_volume(
 
     # remove far away points
     plane_vol_idx = plane_vol_idx[
-        np.linalg.norm(plane_vol_idx - center_point, axis=1) < MAX_PLANE_SIZE,
+        np.linalg.norm(plane_vol_idx - center_point, axis=1) < max_radius,
         :,
     ]
 
@@ -173,7 +180,7 @@ def smooth_skeletonize(segmentation: np.ndarray) -> tuple[np.ndarray, np.ndarray
     graph = skeleton_points_to_graph(np.argwhere(skel))
     points = np.array(graph_diameter_path(graph))
 
-    # the path can come out in either direction; plane_drawer relies on it to tell inlet from outlet
+    # the path can come out in either direction, so pick one; orient_against_flow has the final say
     if points[0, 0] < points[-1, 0]:
         points = points[::-1]
 
@@ -184,10 +191,45 @@ def smooth_skeletonize(segmentation: np.ndarray) -> tuple[np.ndarray, np.ndarray
     return skel, points, np.asarray(new_points).T, np.asarray(first_deriv).T
 
 
+def orient_against_flow(
+    spline_points: np.ndarray,
+    spline_deriv: np.ndarray,
+    flow_data: np.ndarray,
+    segmentation: np.ndarray,
+    dx: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Make the centerline run from outlet to inlet, which is the order plane_drawer expects.
+
+    Every voxel's velocity is projected onto the centerline direction at its closest centerline point. If the average over
+    the vessel and the cardiac cycle points along the centerline, the centerline is reversed.
+
+    Args:
+        spline_points (np.ndarray): Points that make up the spline
+        spline_deriv (np.ndarray): Gradient of the spline
+        flow_data (np.ndarray): Velocity (component, x, y, z, t)
+        segmentation (np.ndarray): 3D binary segmentation array
+        dx (np.ndarray): Voxel spacing in meters
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: spline points and derivative, reversed if needed
+
+    """
+    voxels = np.argwhere(segmentation)
+    _, closest = cKDTree(spline_points * dx).query(voxels * dx)
+    tangents = spline_deriv / np.linalg.norm(spline_deriv, axis=1, keepdims=True)
+
+    mean_velocity = flow_data[:, *voxels.T].mean(axis=-1).T
+    if np.sum(mean_velocity * tangents[closest]) > 0:
+        return spline_points[::-1], -spline_deriv[::-1]
+
+    return spline_points, spline_deriv
+
+
 def plane_drawer(
     segmentation: np.ndarray,
     spline_points: np.ndarray,
     spline_deriv: np.ndarray,
+    dx: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Generate planes and plot them with the segmentation and spline.
 
@@ -200,6 +242,7 @@ def plane_drawer(
         segmentation (np.ndarray): Binary image of segmentation mask
         spline_points (np.ndarray): Points that make up the spline
         spline_deriv (np.ndarray): Gradient of the spline. Necessary for plane generation.
+        dx (np.ndarray): Voxel spacing in meters, used to size the planes.
 
     Returns:
         tuple[np.ndarray, np.ndarray]: outlet plane mask and inlet plane mask, respectively
@@ -244,6 +287,7 @@ def plane_drawer(
     )
 
     # add planes
+    max_radius = MAX_PLANE_RADIUS / np.mean(dx)
     planes = []
     for i in range(spline_points.shape[0]):
         center_point = np.array(
@@ -253,9 +297,10 @@ def plane_drawer(
         plane = find_planes(
             np.array([spline_points[i, 0], spline_points[i, 1], spline_points[i, 2]]),
             np.array([spline_deriv[i, 0], spline_deriv[i, 1], spline_deriv[i, 2]]),
+            max_radius,
         )
 
-        plane, plane_seg = generate_plane_volume(plane, segmentation, center_point)
+        plane, plane_seg = generate_plane_volume(plane, segmentation, center_point, max_radius)
         planes.append(plane_seg)
 
         fig.add_trace(

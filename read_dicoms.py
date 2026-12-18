@@ -511,7 +511,8 @@ def _export_to_vti(
     logger.info("Exporting to VTI...")
     for t in tqdm(range(res[-1])):
         # write velocity field one timestep at a time
-        vel = (flow_data[:, :, :, :, t] * mask).reshape(3, -1, order="F").T
+        mask_t = mask[..., t] if mask.ndim == 4 else mask  # dynamic masks have a time axis
+        vel = (flow_data[:, :, :, :, t] * mask_t).reshape(3, -1, order="F").T
 
         out_path = f"data/{data_id}/vti/{data_id}_flow_{t:03d}.vti"
 
